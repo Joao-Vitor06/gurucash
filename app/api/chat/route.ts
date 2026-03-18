@@ -52,4 +52,4 @@ export async function POST(req: NextRequest) {
       resposta: "O GuruIA teve um problema técnico. Verifique o modelo da Groq ou a chave API." 
     }, { status: 500 });
   }
-} 
+}
