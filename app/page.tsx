@@ -27,6 +27,18 @@ export default function GuruCashApp() {
   const [uploading, setUploading] = useState(false);
   const [modalPerfilAberto, setModalPerfilAberto] = useState(false);
 
+  // --- LÓGICA DO GOOGLE (Correta) ---
+  const handleLoginGoogle = async () => {
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: {
+        redirectTo: window.location.origin 
+      }
+    });
+    if (error) alert("Erro ao logar com Google: " + error.message);
+  };
+
+
   // --- DATA STATES ---
   const [user, setUser] = useState<any>(null);
   const [perfil, setPerfil] = useState({ username: "", avatar_url: "" });
@@ -57,6 +69,7 @@ export default function GuruCashApp() {
   const [perguntaIA, setPerguntaIA] = useState("");
   const [mensagens, setMensagens] = useState<{ role: 'user' | 'ia', content: string }[]>([]);
   const [loadingIA, setLoadingIA] = useState(false);
+  const [insightIA, setInsightIA] = useState("Analisando suas finanças..."); // NOVO ESTADO PARA DICA
   const scrollRef = useRef<HTMLDivElement>(null);
 
   // --- AUTO SCROLL LOGIC ---
@@ -103,7 +116,13 @@ export default function GuruCashApp() {
 
   const fetchPerfil = async (userId: string) => {
     const { data, error } = await supabase.from("perfis").select("*").eq("id", userId).single();
-    if (data) setPerfil(data);
+    if (data) {
+        setPerfil(data);
+        if (data.meta_mensal) {
+          setMetaMensal(Number(data.meta_mensal));
+          setInputMeta(data.meta_mensal.toString());
+        }
+    }
     else if (error && error.code === "PGRST116") setModalPerfilAberto(true);
   };
 
@@ -209,17 +228,35 @@ export default function GuruCashApp() {
   const porcentagemMeta = metaMensal > 0 ? Math.min((despesasMes / metaMensal) * 100, 100) : 0;
   const economia = receitasMes > 0 ? Math.round(((receitasMes - despesasMes) / receitasMes) * 100) : 0;
 
-  // --- SISTEMA DE INSIGHTS AUTOMÁTICOS ---
-  const gerarInsight = () => {
-    if (transacoesMes.length === 0) return "Bem-vindo! Lance seus primeiros gastos para eu analisar seu perfil.";
-    const gastoPercentual = (despesasMes / metaMensal) * 100;
-    if (gastoPercentual >= 100) return "Atenção: Meta atingida. Segure gastos não essenciais.";
-    if (gastoPercentual >= 80) return "Cuidado! Você já consumiu 80% do seu limite mensal.";
-    if (economia > 30 && despesasMes > 0) return "Excelente! Você está economizando bem. Considere investir o excedente.";
-    if (despesasMes > receitasMes && receitasMes > 0) return "Alerta: Gastos maiores que ganhos. Revise seus custos.";
-    return "Seu perfil de gastos está estável. Mantenha o foco!";
+  // --- NOVO SISTEMA DE DICAS COM IA ---
+  const obterInsightIA = async () => {
+    if (transacoesMes.length === 0) {
+      setInsightIA("Lance seus primeiros gastos para eu analisar seu perfil.");
+      return;
+    }
+    try {
+      const res = await fetch("/api/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ 
+          pergunta: "Baseado nos meus gastos deste mês, me dê uma dica financeira muito curta e direta (máximo 15 palavras) sobre meu comportamento atual.", 
+          transacoes: transacoesMes, 
+          saldoAtual: saldoMes 
+        }),
+      });
+      const data = await res.json();
+      setInsightIA(data.resposta);
+    } catch (e) {
+      setInsightIA("Mantenha o foco nos seus objetivos financeiros!");
+    }
   };
-  const insightDoGuru = gerarInsight();
+
+  // Trigger para atualizar a dica sempre que as transações mudarem
+  useEffect(() => {
+    if (user && transacoes.length > 0) {
+      obterInsightIA();
+    }
+  }, [transacoesMes.length, saldoMes]);
 
   // --- EVOLUÇÃO REAL ÚLTIMOS 5 MESES ---
   const mesesAbreviados = ['Jan', 'Fev', 'Mar', 'Abr', 'Mai', 'Jun', 'Jul', 'Ago', 'Set', 'Out', 'Nov', 'Dez'];
@@ -251,11 +288,17 @@ export default function GuruCashApp() {
     return acc;
   }, []);
 
-  const handleUpdateMeta = () => {
+  const handleUpdateMeta = async () => {
     const novaMeta = Number(inputMeta);
-    setMetaMensal(novaMeta);
-    localStorage.setItem("guru_meta", novaMeta.toString());
-    alert("Meta financeira atualizada!");
+    if (isNaN(novaMeta)) return alert("Digite um valor válido.");
+    const { error } = await supabase.from("perfis").update({ meta_mensal: novaMeta }).eq("id", user.id);
+    if (!error) {
+      setMetaMensal(novaMeta);
+      localStorage.setItem("guru_meta", novaMeta.toString());
+      alert("Meta financeira atualizada!");
+    } else {
+      alert("Erro ao salvar meta: " + error.message);
+    }
   };
 
   const handleSalvar = async () => {
@@ -280,29 +323,40 @@ export default function GuruCashApp() {
   };
 
   const perguntarParaIA = async () => {
-    if (!perguntaIA.trim()) return;
-    const msgUser = perguntaIA;
-    setMensagens(prev => [...prev, { role: 'user', content: msgUser }]);
-    setPerguntaIA("");
-    setLoadingIA(true);
-    try {
-      const res = await fetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pergunta: msgUser, transacoes: transacoesMes, saldoAtual: saldoMes }),
-      });
-      const data = await res.json();
-      setMensagens(prev => [...prev, { role: 'ia', content: data.resposta }]);
-    } catch (e) { console.error(e); }
+  if (!perguntaIA.trim()) return;
+
+  // Criamos a constante msgUser para facilitar o uso no restante da função
+  const msgUser = perguntaIA; 
+
+  setMensagens(prev => [...prev, { role: 'user', content: msgUser }]);
+  setPerguntaIA("");
+  setLoadingIA(true);
+
+  try {
+    const res = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ 
+        pergunta: msgUser, // Agora msgUser existe aqui em cima
+        transacoes: transacoesMes, 
+        saldoAtual: saldoMes 
+      }),
+    });
+    const data = await res.json();
+    setMensagens(prev => [...prev, { role: 'ia', content: data.resposta }]);
+  } catch (e) { 
+    console.error(e); 
+  } finally {
     setLoadingIA(false);
-  };
+  }
+};
 
   // --- TELA DE LOGIN ---
   if (!user) {
     return (
       <div className={`h-screen flex flex-col items-center justify-center p-6 transition-colors duration-500 ${darkMode ? 'bg-zinc-950 text-white' : 'bg-zinc-50 text-zinc-900'}`}>
         <h1 className="text-4xl font-black italic tracking-tighter mb-8 text-indigo-600">GURUCASH</h1>
-        <form onSubmit={handleAuth} className={`w-full max-w-sm p-8 rounded-[40px] text-center space-y-6 shadow-2xl transition-colors duration-500 border ${darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-white border-zinc-200'}`}>
+        <form onSubmit={handleAuth} className={`w-full max-w-sm p-8 rounded-[40px] text-center space-y-4 shadow-2xl transition-colors duration-500 border ${darkMode ? 'bg-zinc-900 border-zinc-800' : 'bg-white border-zinc-200'}`}>
           <h2 className="font-bold text-lg">{isLoginModo ? "Acesse sua conta" : "Crie sua conta"}</h2>
           <input 
             type="email" 
@@ -327,6 +381,23 @@ export default function GuruCashApp() {
           >
             {authLoading ? <Loader2 className="animate-spin" size={24} /> : (isLoginModo ? "ENTRAR" : "CADASTRAR")}
           </button>
+
+          {/* O BOTÃO ENTRA AQUI, FORA DA FUNÇÃO ACIMA */}
+          <div className="relative flex py-2 items-center">
+            <div className="flex-grow border-t border-zinc-800"></div>
+            <span className="flex-shrink mx-4 text-zinc-500 text-xs font-bold uppercase">ou</span>
+            <div className="flex-grow border-t border-zinc-800"></div>
+          </div>
+
+          <button 
+            type="button"
+            onClick={handleLoginGoogle}
+            className={`w-full p-4 flex items-center justify-center gap-3 font-bold rounded-2xl border transition-all active:scale-95 ${darkMode ? 'bg-zinc-900 border-zinc-800 text-white' : 'bg-white border-zinc-200 text-zinc-900 shadow-sm'}`}
+          >
+            <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" className="w-5 h-5" alt="Google" />
+            Entrar com Google
+          </button>
+
           <p 
             onClick={() => setIsLoginModo(!isLoginModo)} 
             className={`text-xs font-bold cursor-pointer hover:underline transition-colors ${darkMode ? 'text-zinc-400' : 'text-zinc-500'}`}
@@ -396,13 +467,14 @@ export default function GuruCashApp() {
              </div>
           </div>
 
+          {/* DICA DO GURU ATUALIZADA PARA USAR O ESTADO DA IA */}
           <div className="bg-indigo-600/10 border border-indigo-500/20 p-6 rounded-[32px] flex gap-4 items-start animate-in slide-in-from-left-4 duration-700">
             <div className="bg-indigo-600 p-2 rounded-xl text-white shadow-lg">
               <Info size={20} />
             </div>
             <div>
-              <p className="text-indigo-400 text-[10px] font-black uppercase tracking-widest mb-1">Dica do Guru</p>
-              <p className="text-xs font-bold leading-relaxed opacity-90">{insightDoGuru}</p>
+              <p className="text-indigo-400 text-[10px] font-black uppercase tracking-widest mb-1">Dica do Guru IA</p>
+              <p className="text-xs font-bold leading-relaxed opacity-90">{insightIA}</p>
             </div>
           </div>
         </div>
@@ -430,17 +502,31 @@ export default function GuruCashApp() {
              </div>
           </div>
 
-          <div className={`p-6 rounded-[32px] border h-[300px] ${darkMode ? 'bg-zinc-900/30 border-zinc-800' : 'bg-white border-zinc-200 shadow-sm'}`}>
-             <h3 className="text-[10px] font-black uppercase mb-6 tracking-widest text-zinc-500">Histórico de Meses</h3>
-             <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={dadosEvolucao}>
-                  <XAxis dataKey="name" axisLine={false} tickLine={false} fontSize={10} tick={{fill: '#71717a'}} />
-                  <Bar dataKey="receitas" fill="#10b981" radius={[4, 4, 0, 0]} barSize={10} />
-                  <Bar dataKey="despesas" fill="#fb7185" radius={[4, 4, 0, 0]} barSize={10} />
-                  <Tooltip cursor={{fill: 'transparent'}} contentStyle={{backgroundColor: darkMode ? '#18181b' : '#ffffff', border: 'none', borderRadius: '12px', fontSize: '10px'}} />
-                </BarChart>
-             </ResponsiveContainer>
-          </div>
+      {/* 1. Adicionado min-w-0 aqui na div pai */}
+<div className={`p-6 rounded-[32px] border h-[300px] w-full min-w-0 ${darkMode ? 'bg-zinc-900/30 border-zinc-800' : 'bg-white border-zinc-200 shadow-sm'}`}>
+  <h3 className="text-[10px] font-black uppercase mb-6 tracking-widest text-zinc-500">Histórico de Meses</h3>
+  
+  {/* 2. Adicionado minWidth e minHeight no ResponsiveContainer */}
+  <ResponsiveContainer width="100%" height="100%" minWidth={0} minHeight={0}>
+    <BarChart data={dadosEvolucao}>
+      <XAxis dataKey="name" axisLine={false} tickLine={false} fontSize={10} tick={{fill: '#71717a'}} />
+      <Bar dataKey="receitas" fill="#10b981" radius={[4, 4, 0, 0]} barSize={10} />
+      <Bar dataKey="despesas" fill="#fb7185" radius={[4, 4, 0, 0]} barSize={10} />
+      {/* Aqui aproveitei para colocar o formatter que deixa o valor bonito com 2 casas decimais no balãozinho */}
+      <Tooltip 
+  cursor={{ fill: 'transparent' }} 
+  contentStyle={{ 
+    backgroundColor: darkMode ? '#18181b' : '#ffffff', 
+    border: 'none', 
+    borderRadius: '12px', 
+    fontSize: '10px' 
+  }} 
+  // O segredo está no Number(value) para garantir que o toFixed funcione
+  formatter={(value: any) => `R$ ${Number(value).toFixed(2)}`}
+/>
+    </BarChart>
+  </ResponsiveContainer>
+</div>
 
           <div className={`p-6 rounded-[32px] border h-[300px] ${darkMode ? 'bg-zinc-900/30 border-zinc-800' : 'bg-white border-zinc-200 shadow-sm'}`}>
              <h3 className="text-[10px] font-black uppercase mb-4 tracking-widest text-zinc-500">Categorias</h3>
