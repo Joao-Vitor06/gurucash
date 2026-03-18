@@ -1,67 +1,55 @@
 import Groq from "groq-sdk";
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 
-const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
+// Garante que a chave existe antes de iniciar
+const apiKey = process.env.GROQ_API_KEY;
+const groq = new Groq({ apiKey: apiKey || "" });
 
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
   try {
-    const { pergunta, transacoes, saldoAtual } = await req.json();
+    const body = await req.json();
+    
+    // Pegando os dados vindos do page.tsx
+    const { pergunta, transacoes, saldoAtual } = body;
 
-    if (!process.env.GROQ_API_KEY) {
-      return NextResponse.json({ resposta: "Erro: Chave Groq não configurada." }, { status: 500 });
+    if (!apiKey) {
+      console.error("ERRO: Variável GROQ_API_KEY não encontrada no .env.local");
+      return NextResponse.json({ resposta: "Erro de configuração no servidor." }, { status: 500 });
     }
 
-    // Preparar um resumo de categorias para a IA não se perder em JSON bruto
-    const resumoCategorias = transacoes.reduce((acc: any, t: any) => {
-      const cat = t.categorias?.nome || "Outros";
-      acc[cat] = (acc[cat] || 0) + t.valor;
-      return acc;
-    }, {});
-
-    const prompt = `Você é o "GuruCash", um consultor financeiro de elite, motivador e muito direto.
-# CONTEXTO ATUAL DO USUÁRIO
-- Saldo em Conta: R$ ${saldoAtual .toFixed(2)} 
-- Resumo de Gastos: ${JSON.stringify(resumoCategorias)}
-- Total de Movimentações: ${transacoes.length}
-
-# SUA MISSÃO E REGRAS DE OURO
-1. ANALISE DE GASTOS: Se o usuário perguntar sobre gastos, identifique IMEDIATAMENTE o "vilão" (a categoria com maior valor).
-2. TOM DE VOZ: 
-   - Saldo Positivo: Incentive a reserva de emergência ou investimentos.
-   - Saldo Negativo: Dê um "puxão de orelha" amigável e focado em corte de gastos essenciais.
-3. CONTEÚDO EDUCATIVO: Sempre que possível, encaixe as palavras "Reserva", "Meta" ou "Investimento" para educar o usuário.
-4. FILTRO DE ASSUNTO: Se a pergunta não for sobre finanças ou o app GuruCash, responda: "Meu foco é ajudar você a dominar seu dinheiro. Vamos falar sobre suas finanças?"
-5. DICA PRÁTICA: Para perguntas sobre economia, sugira uma ação real baseada na categoria onde ele mais gasta.
-6. FORMATO: Respostas curtas (máximo 4 frases). Use bullet points se precisar listar algo. Sem rodeios.
-7. LINGUAGEM: Proibido jargões técnicos complexos. Fale como alguém do dia a dia.
-
-# PERGUNTA DO USUÁRIO: 
-"${pergunta}"
-`;
+    // Formatação melhorada para a IA entender datas e categorias
+    const extratoTexto = Array.isArray(transacoes) && transacoes.length > 0 
+      ? transacoes.map((t: any) => {
+          const data = t.data ? new Date(t.data).toLocaleDateString('pt-BR') : 'Sem data';
+          return `- ${data} | ${t.descricao || 'Gasto'}: R$ ${Number(t.valor || 0).toFixed(2)}`;
+        }).join('\n')
+      : "Nenhuma transação encontrada.";
 
     const chatCompletion = await groq.chat.completions.create({
       messages: [
-        {
-          role: "system",
-          content: "Você é o GuruCash. Use português do Brasil. Seja breve, assertivo e use termos como 'investimento', 'reserva' e 'meta'."
+        { 
+          role: "system", 
+          content: `Você é o GuruCash, um mentor financeiro. 
+          Use os dados abaixo para responder o usuário de forma curta e direta.
+          
+          SALDO ATUAL: R$ ${Number(saldoAtual || 0).toFixed(2)}
+          EXTRATO DETALHADO:
+          ${extratoTexto}` 
         },
-        {
-          role: "user",
-          content: prompt,
-        },
+        { role: "user", content: pergunta },
       ],
-      model: "llama-3.3-70b-versatile",
-      temperature: 0.7, // Criatividade equilibrada
+      // MODELO ATUALIZADO: O 'specdec' não existe mais. Use o 'versatile' ou '8192'
+      model: "llama-3.3-70b-versatile", 
+      temperature: 0.5,
     });
 
-    const resposta = chatCompletion.choices[0]?.message?.content || "Estou processando seus números, pergunte novamente em um segundo.";
-
-    return NextResponse.json({ resposta });
+    return NextResponse.json({ resposta: chatCompletion.choices[0]?.message?.content || "Sem resposta." });
 
   } catch (error: any) {
-    console.error("ERRO GROQ:", error);
+    console.error("--- ERRO NA API DO GURU ---");
+    console.error(error.message || error);
     return NextResponse.json({ 
-      resposta: "O GuruIA teve um pequeno soluço técnico. Tente perguntar novamente!" 
+      resposta: "O GuruIA teve um problema técnico. Verifique o modelo da Groq ou a chave API." 
     }, { status: 500 });
   }
-}
+} 
